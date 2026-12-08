@@ -35,6 +35,7 @@ Dann <http://localhost:3000> öffnen.
 | `/zufall` | Namen ziehen — als Schnelldurchlauf oder am Glücksrad, wahlweise ohne Wiederholung |
 | `/anzeige` | Ein Satz, die ganze Wand. Schriftgröße passt sich der Textlänge an |
 | `/tafel` | Whiteboard mit Stift, Radierer, Raster und einer Abdeckung zum schrittweisen Aufdecken |
+| `/poster` | Poster gestalten: Bilder und Collagen, Text in neun Schriften, Formen, Emojis, Stift und Textmarker. Export als PNG oder PDF (A4/A3). Läuft komplett im Browser, der Entwurf bleibt auf dem Gerät |
 | `/sitzplan` | Sitzplan per Antippen, zufällig verteilbar, pro Klasse gespeichert |
 | `/dienste` | Dienste rotieren automatisch nach Kalenderwoche |
 | `/noten` | Punkte zu Note für Oberstufe und Sek I, dazu der volle Punkteschlüssel zum Ausdrucken |

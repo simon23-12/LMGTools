@@ -127,6 +127,14 @@ export const TOOLS: Tool[] = [
     icon: "grid",
   },
   {
+    slug: "poster",
+    name: "Poster",
+    tagline: "Bilder, Collage, Text und Malen — als PNG oder PDF",
+    category: "Klasse",
+    accent: "var(--a-orange)",
+    icon: "poster",
+  },
+  {
     slug: "sitzplan",
     name: "Sitzplan",
     tagline: "Ziehen, ablegen, auslosen",
