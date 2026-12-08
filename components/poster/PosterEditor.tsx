@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useReducer, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import type { KonvaEventObject, Node as KNode } from "konva/lib/Node";
 import type { Stage as KStage } from "konva/lib/Stage";
 import type { Line as KLine } from "konva/lib/shapes/Line";
@@ -30,7 +31,9 @@ import {
   bildLaden,
   entwurfLaden,
   entwurfSpeichern,
+  formPfad,
   fuellZuschnitt,
+  istBilddatei,
   istDunkel,
   neueId,
   type BildEl,
@@ -52,6 +55,7 @@ import { SCHRIFTEN, schriftFamilie, schriftenLaden } from "@/lib/poster-fonts";
 
 type Werkzeug = "auswahl" | "stift" | "radierer";
 type Popover = "text" | "form" | "emoji" | "collage" | "export" | null;
+type Ergebnis = { blob: Blob; name: string; vorschau: string; art: "png" | "a4" | "a3" };
 
 const EMOJIS = [
   "⭐", "❤️", "🔥", "✅", "❌", "❗", "❓", "💡",
@@ -162,10 +166,13 @@ function useBild(src: string): HTMLImageElement | null {
 }
 
 type KnotenProps = {
+  name: string;
   draggable: boolean;
   listening: boolean;
-  onPointerDown: () => void;
+  onPointerDown: (e: KonvaEventObject<PointerEvent>) => void;
+  onDragStart: (e: KonvaEventObject<DragEvent>) => void;
   onDragEnd: (e: KonvaEventObject<DragEvent>) => void;
+  onTransformStart: () => void;
   onTransform: (e: KonvaEventObject<Event>) => void;
   onTransformEnd: (e: KonvaEventObject<Event>) => void;
 };
@@ -217,8 +224,15 @@ export default function PosterEditor() {
   const [popover, setPopover] = useState<Popover>(null);
   const [exportLaeuft, setExportLaeuft] = useState(false);
   const [flaeche, setFlaeche] = useState({ w: 0, h: 0 });
+  /** null = Poster eingepasst; sonst Zoom (1 = eingepasst) und Verschiebung in px */
+  const [ansicht, setAnsicht] = useState<{ zoom: number; x: number; y: number } | null>(null);
+  const [ergebnis, setErgebnis] = useState<Ergebnis | null>(null);
+  // Finger statt Maus: groessere Anfasser. Der Editor laeuft nur im Browser.
+  const [grob] = useState(() => window.matchMedia("(pointer: coarse)").matches);
 
   const flaecheRef = useRef<HTMLDivElement>(null);
+  const pinchAktiv = useRef(false);
+  const pencilGesehen = useRef(false);
   const stageRef = useRef<KStage>(null);
   const trRef = useRef<KTransformer>(null);
   const liveRef = useRef<KLine>(null);
@@ -269,6 +283,113 @@ export default function PosterEditor() {
 
   const massstab =
     flaeche.w > 0 ? Math.max(0.05, Math.min((flaeche.w - 40) / F.w, (flaeche.h - 40) / F.h)) : 0;
+  const sicht = ansicht
+    ? { s: massstab * ansicht.zoom, x: ansicht.x, y: ansicht.y }
+    : { s: massstab, x: (flaeche.w - F.w * massstab) / 2, y: (flaeche.h - F.h * massstab) / 2 };
+
+  /* Zwei Finger: zoomen und verschieben. Laeuft direkt auf dem Stage,
+     ohne React — erst am Ende der Geste wird die Ansicht gemerkt. */
+  const massstabRef = useRef(massstab);
+  useEffect(() => {
+    massstabRef.current = massstab;
+  });
+  useEffect(() => {
+    const el = flaecheRef.current;
+    if (!el) return;
+    let start: { dist: number; cx: number; cy: number; s: number; x: number; y: number } | null = null;
+
+    const punkt = (t: Touch) => {
+      const r = el.getBoundingClientRect();
+      return { x: t.clientX - r.left, y: t.clientY - r.top };
+    };
+
+    function beginnen(e: TouchEvent) {
+      const stage = stageRef.current;
+      if (e.touches.length !== 2 || !stage) return;
+      e.preventDefault();
+      pinchAktiv.current = true;
+      // Was der erste Finger angefangen hat, wird verworfen.
+      zeichnet.current = null;
+      radiert.current = false;
+      liveRef.current?.visible(false);
+      trRef.current?.stopTransform();
+      stage.find(".element").forEach((n) => {
+        if (n.isDragging()) n.stopDrag();
+      });
+      const a = punkt(e.touches[0]);
+      const b = punkt(e.touches[1]);
+      start = {
+        dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+        cx: (a.x + b.x) / 2,
+        cy: (a.y + b.y) / 2,
+        s: stage.scaleX(),
+        x: stage.x(),
+        y: stage.y(),
+      };
+    }
+
+    function bewegen(e: TouchEvent) {
+      const stage = stageRef.current;
+      if (!start || e.touches.length !== 2 || !stage) return;
+      e.preventDefault();
+      const a = punkt(e.touches[0]);
+      const b = punkt(e.touches[1]);
+      const fit = massstabRef.current;
+      const s = Math.min(fit * 6, Math.max(fit * 0.6, (start.s * Math.hypot(a.x - b.x, a.y - b.y)) / start.dist));
+      const lx = (start.cx - start.x) / start.s;
+      const ly = (start.cy - start.y) / start.s;
+      const cx = (a.x + b.x) / 2;
+      const cy = (a.y + b.y) / 2;
+      stage.scale({ x: s, y: s });
+      stage.position({ x: cx - lx * s, y: cy - ly * s });
+      stage.batchDraw();
+    }
+
+    function beenden(e: TouchEvent) {
+      if (e.touches.length > 0 && start) return;
+      const stage = stageRef.current;
+      if (start && stage) {
+        setAnsicht({ zoom: stage.scaleX() / massstabRef.current, x: stage.x(), y: stage.y() });
+      }
+      start = null;
+      if (e.touches.length === 0) pinchAktiv.current = false;
+    }
+
+    // Safari: die eigene Seiten-Zoomgeste auf der Arbeitsflaeche abschalten.
+    const blockieren = (e: Event) => e.preventDefault();
+
+    el.addEventListener("touchstart", beginnen, { passive: false });
+    el.addEventListener("touchmove", bewegen, { passive: false });
+    el.addEventListener("touchend", beenden);
+    el.addEventListener("touchcancel", beenden);
+    el.addEventListener("gesturestart", blockieren);
+    el.addEventListener("gesturechange", blockieren);
+    return () => {
+      el.removeEventListener("touchstart", beginnen);
+      el.removeEventListener("touchmove", bewegen);
+      el.removeEventListener("touchend", beenden);
+      el.removeEventListener("touchcancel", beenden);
+      el.removeEventListener("gesturestart", blockieren);
+      el.removeEventListener("gesturechange", blockieren);
+    };
+  }, []);
+
+  /* Trackpad am Mac: Zwei-Finger-Zoom kommt als Mausrad mit Ctrl */
+  function rad(e: KonvaEventObject<WheelEvent>) {
+    const stage = stageRef.current;
+    if (!stage) return;
+    e.evt.preventDefault();
+    const s = stage.scaleX();
+    if (e.evt.ctrlKey || e.evt.metaKey) {
+      const p = stage.getPointerPosition() ?? { x: flaeche.w / 2, y: flaeche.h / 2 };
+      const neu = Math.min(massstab * 6, Math.max(massstab * 0.6, s * Math.exp(-e.evt.deltaY * 0.01)));
+      const lx = (p.x - stage.x()) / s;
+      const ly = (p.y - stage.y()) / s;
+      setAnsicht({ zoom: neu / massstab, x: p.x - lx * neu, y: p.y - ly * neu });
+    } else if (ansicht) {
+      setAnsicht({ ...ansicht, x: ansicht.x - e.evt.deltaX, y: ansicht.y - e.evt.deltaY });
+    }
+  }
 
   /* Transformer an das gewaehlte Element haengen */
   useEffect(() => {
@@ -309,11 +430,11 @@ export default function PosterEditor() {
       ausrichtung: titel ? "center" : "left",
       kontur: false,
     };
-    hinzufuegen([el]);
-    window.setTimeout(() => {
-      textFeld.current?.focus();
-      textFeld.current?.select();
-    }, 50);
+    // Synchron rendern und noch im Tipp fokussieren — nur dann klappt
+    // auf dem iPad die Bildschirmtastatur auf.
+    flushSync(() => hinzufuegen([el]));
+    textFeld.current?.focus();
+    textFeld.current?.select();
   }
 
   function emojiHinzufuegen(zeichen: string) {
@@ -359,8 +480,17 @@ export default function PosterEditor() {
   }
 
   async function bilderHinzufuegen(dateien: Iterable<File>) {
-    const liste = [...dateien].filter((d) => d.type.startsWith("image/")).slice(0, 12);
-    const bilder = (await Promise.all(liste.map(bildLaden))).filter((b) => b !== null);
+    const liste = [...dateien].filter(istBilddatei).slice(0, 12);
+    // Nacheinander statt parallel: zwoelf Kamerafotos gleichzeitig
+    // dekodiert sprengen den Speicher eines aelteren iPads.
+    const bilder = [];
+    for (const d of liste) {
+      const b = await bildLaden(d);
+      if (b) bilder.push(b);
+    }
+    if (liste.length > 0 && bilder.length === 0) {
+      window.alert("Dieses Bild konnte nicht geöffnet werden. Versuch es mit einem JPG oder PNG.");
+    }
     hinzufuegen(
       bilder.map((b, i) => {
         const f = Math.min((F.w * 0.6) / b.natW, (F.h * 0.45) / b.natH);
@@ -384,8 +514,12 @@ export default function PosterEditor() {
   }
 
   async function collageFuellen(c: Collage, dateien: Iterable<File>) {
-    const liste = [...dateien].filter((d) => d.type.startsWith("image/")).slice(0, c.zellen.length);
-    const bilder = (await Promise.all(liste.map(bildLaden))).filter((b) => b !== null);
+    const liste = [...dateien].filter(istBilddatei).slice(0, c.zellen.length);
+    const bilder = [];
+    for (const d of liste) {
+      const b = await bildLaden(d);
+      if (b) bilder.push(b);
+    }
     const rand = 60;
     const luecke = 20;
     const oben = F.h * (doc.format === "quer" ? 0.22 : 0.2);
@@ -505,8 +639,11 @@ export default function PosterEditor() {
 
   function stageDown(e: KonvaEventObject<PointerEvent>) {
     const stage = e.target.getStage();
-    if (!stage) return;
+    if (!stage || pinchAktiv.current || e.evt.isPrimary === false) return;
     if (werkzeug === "stift") {
+      // Sobald ein Apple Pencil malt, malen Finger und Handballen nicht mehr.
+      if (e.evt.pointerType === "pen") pencilGesehen.current = true;
+      else if (e.evt.pointerType === "touch" && pencilGesehen.current) return;
       const p = stage.getRelativePointerPosition();
       const l = liveRef.current;
       if (!p || !l) return;
@@ -532,7 +669,7 @@ export default function PosterEditor() {
 
   function stageMove(e: KonvaEventObject<PointerEvent>) {
     const stage = e.target.getStage();
-    if (!stage) return;
+    if (!stage || pinchAktiv.current || e.evt.isPrimary === false) return;
     if (zeichnet.current) {
       const p = stage.getRelativePointerPosition();
       if (!p) return;
@@ -544,7 +681,8 @@ export default function PosterEditor() {
     }
   }
 
-  function stageUp() {
+  function stageUp(e: KonvaEventObject<PointerEvent>) {
+    if (e.evt.isPrimary === false) return;
     radiert.current = false;
     const punkte = zeichnet.current;
     zeichnet.current = null;
@@ -617,7 +755,9 @@ export default function PosterEditor() {
         );
         break;
       case "form":
-        dispatch(elementAendern(el.id, { ...basis, w: 100 * sx, h: 100 * sy }));
+        node.scaleX(1);
+        node.scaleY(1);
+        dispatch(elementAendern(el.id, { ...basis, w: Math.max(16, el.w * sx), h: Math.max(16, el.h * sy) }));
         break;
       case "strich":
         dispatch(elementAendern(el.id, { ...basis, scaleX: sx, scaleY: sy }));
@@ -627,12 +767,29 @@ export default function PosterEditor() {
 
   function knotenProps(el: Element): KnotenProps {
     return {
+      name: "element",
       draggable: werkzeug === "auswahl",
       listening: werkzeug !== "stift",
-      onPointerDown: () => {
-        if (werkzeug === "auswahl") setAuswahl(el.id);
+      onPointerDown: (e) => {
+        // Der zweite Finger einer Zoomgeste waehlt nichts aus.
+        if (werkzeug === "auswahl" && e.evt.isPrimary !== false && !pinchAktiv.current) setAuswahl(el.id);
       },
-      onDragEnd: (e) => dispatch(elementAendern(el.id, { x: e.target.x(), y: e.target.y() })),
+      onDragStart: (e) => {
+        if (pinchAktiv.current) e.target.stopDrag();
+      },
+      onDragEnd: (e) => {
+        const node = e.target;
+        if (pinchAktiv.current) {
+          // Von der Zoomgeste abgebrochen — Element bleibt, wo es war.
+          node.position({ x: el.x, y: el.y });
+          return;
+        }
+        if (node.x() === el.x && node.y() === el.y) return;
+        dispatch(elementAendern(el.id, { x: node.x(), y: node.y() }));
+      },
+      onTransformStart: () => {
+        if (pinchAktiv.current) trRef.current?.stopTransform();
+      },
       onTransform: (e) => transformLive(el, e.target),
       onTransformEnd: (e) => transformEnde(el, e.target),
     };
@@ -678,14 +835,18 @@ export default function PosterEditor() {
             x={el.x}
             y={el.y}
             rotation={el.rotation}
-            data={FORM_PFADE[el.form]}
-            scaleX={el.w / 100}
-            scaleY={el.h / 100}
+            data={formPfad(el.form, el.w, el.h)}
             fill={el.fuellung || undefined}
             stroke={el.linie || undefined}
             strokeWidth={el.linie ? el.linienBreite : 0}
-            strokeScaleEnabled={false}
             lineJoin="round"
+            // Auch eine reine Randform soll sich im Inneren antippen lassen.
+            hitFunc={(ctx, shape) => {
+              ctx.beginPath();
+              ctx.rect(0, 0, el.w, el.h);
+              ctx.closePath();
+              ctx.fillStrokeShape(shape);
+            }}
             {...props}
           />
         );
@@ -706,8 +867,8 @@ export default function PosterEditor() {
             lineCap="round"
             lineJoin="round"
             tension={0.3}
-            hitStrokeWidth={Math.max(28, el.breite)}
-            strokeScaleEnabled={false}
+            // Mit dem Finger treffbar: mindestens ~30 px auf dem Bildschirm
+            hitStrokeWidth={Math.max(el.breite, 30 / Math.max(0.01, sicht.s * Math.max(el.scaleX, el.scaleY)))}
             {...props}
           />
         );
@@ -734,25 +895,31 @@ export default function PosterEditor() {
     setPopover(null);
     setAuswahl(null);
     trRef.current?.nodes([]);
-    trRef.current?.getLayer()?.batchDraw();
+    // Kurz auf Massstab 1 stellen und synchron rendern: So kommt immer das
+    // ganze Poster heraus, egal wie weit gerade hineingezoomt ist.
+    const vorher = { s: stage.scaleX(), x: stage.x(), y: stage.y() };
+    let canvas: HTMLCanvasElement;
+    // Faktor auf die logische Groesse: A4 → 2400 × 3394 px (≈ 290 dpi).
+    // A3 bleibt mit 3000 × 4243 unter der Canvas-Grenze von iPad-Safari.
+    const faktor = art === "a3" ? 2.5 : 2;
     try {
-      // Faktor auf die logische Groesse: A4 → 2400 × 3394 px (≈ 290 dpi)
-      const faktor = art === "a3" ? 2.5 : 2;
-      const pixelRatio = faktor / stage.scaleX();
+      stage.scale({ x: 1, y: 1 });
+      stage.position({ x: 0, y: 0 });
+      canvas = stage.toCanvas({ x: 0, y: 0, width: F.w, height: F.h, pixelRatio: faktor });
+    } finally {
+      stage.scale({ x: vorher.s, y: vorher.s });
+      stage.position({ x: vorher.x, y: vorher.y });
+      stage.batchDraw();
+    }
+    try {
       const name = dateiname();
       if (art === "png") {
-        const blob = (await stage.toBlob({ pixelRatio, mimeType: "image/png" })) as Blob;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${name}.png`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+        const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/png"));
+        if (!blob) throw new Error("leer");
+        setErgebnis({ blob, name: `${name}.png`, vorschau: URL.createObjectURL(blob), art });
       } else {
         const { jsPDF } = await import("jspdf");
-        const bild = stage.toDataURL({ pixelRatio, mimeType: "image/jpeg", quality: 0.92 });
+        const bild = canvas.toDataURL("image/jpeg", 0.92);
         const kurz = art === "a3" ? 297 : 210;
         const lang = art === "a3" ? 420 : 297;
         const [pw, ph] =
@@ -763,13 +930,22 @@ export default function PosterEditor() {
           format: [pw, ph],
         });
         pdf.addImage(bild, "JPEG", 0, 0, pw, ph);
-        pdf.save(`${name}.pdf`);
+        const blob = pdf.output("blob");
+        setErgebnis({ blob, name: `${name}.pdf`, vorschau: bild, art });
       }
     } catch {
       window.alert("Der Export hat nicht geklappt. Versuch es noch einmal.");
     } finally {
+      // Grosse Canvas sofort freigeben — Safari auf dem iPad hat wenig davon.
+      canvas.width = 0;
+      canvas.height = 0;
       setExportLaeuft(false);
     }
+  }
+
+  function ergebnisSchliessen() {
+    if (ergebnis?.vorschau.startsWith("blob:")) URL.revokeObjectURL(ergebnis.vorschau);
+    setErgebnis(null);
   }
 
   /* ---------------------- Anzeige ------------------------------ */
@@ -791,9 +967,9 @@ export default function PosterEditor() {
         : undefined;
 
   return (
-    <div className="relative flex h-[calc(100dvh-4rem)] min-h-[520px]">
+    <div className="relative flex h-[calc(100vh-4rem)] min-h-[520px] touch-manipulation overscroll-none supports-[height:100dvh]:h-[calc(100dvh-4rem)]">
       {/* Werkzeugleiste */}
-      <nav className="z-20 flex w-[76px] shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-line bg-surface py-3">
+      <nav className="z-20 flex select-none w-[76px] shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-line bg-surface py-3">
         <Werkzeugknopf icon="cursor" label="Auswahl" aktiv={werkzeug === "auswahl"} onClick={() => { setWerkzeug("auswahl"); setPopover(null); }} />
         <Werkzeugknopf icon="pen" label="Stift" aktiv={werkzeug === "stift"} onClick={() => { setWerkzeug("stift"); setAuswahl(null); setPopover(null); }} />
         <Werkzeugknopf icon="eraser" label="Radierer" aktiv={werkzeug === "radierer"} onClick={() => { setWerkzeug("radierer"); setAuswahl(null); setPopover(null); }} />
@@ -930,7 +1106,12 @@ export default function PosterEditor() {
               <Icon name="redo" size={20} />
             </button>
             <p className="ml-2 hidden min-w-0 flex-1 truncate text-sm text-muted sm:block">{hinweis}</p>
-            <div className="ml-auto">
+            <div className="ml-auto flex items-center gap-2">
+              {ansicht ? (
+                <Button variant="outline" size="sm" onClick={() => setAnsicht(null)}>
+                  Einpassen
+                </Button>
+              ) : null}
               <Button variant="primary" icon="download" onClick={() => setPopover(popover === "export" ? null : "export")} disabled={exportLaeuft}>
                 {exportLaeuft ? "Exportiere …" : "Speichern"}
               </Button>
@@ -950,7 +1131,8 @@ export default function PosterEditor() {
           {/* Arbeitsflaeche */}
           <div
             ref={flaecheRef}
-            className="relative min-h-0 flex-1 touch-none overflow-hidden bg-[var(--bg-grain)]"
+            className="relative min-h-0 flex-1 touch-none overflow-hidden bg-[var(--bg-grain)] select-none [-webkit-touch-callout:none]"
+            style={{ cursor: werkzeug === "stift" ? "crosshair" : werkzeug === "radierer" ? "cell" : "default" }}
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
@@ -958,64 +1140,75 @@ export default function PosterEditor() {
             }}
           >
             {massstab > 0 ? (
-              <div className="absolute inset-0 grid place-items-center">
-                <div
-                  className="shadow-[var(--shadow-lg)]"
-                  style={{
-                    width: F.w * massstab,
-                    height: F.h * massstab,
-                    cursor: werkzeug === "stift" ? "crosshair" : werkzeug === "radierer" ? "cell" : "default",
-                  }}
-                >
-                  <Stage
-                    ref={stageRef}
-                    width={F.w * massstab}
-                    height={F.h * massstab}
-                    scaleX={massstab}
-                    scaleY={massstab}
-                    onPointerDown={stageDown}
-                    onPointerMove={stageMove}
-                    onPointerUp={stageUp}
-                    onPointerLeave={stageUp}
-                  >
-                    <Layer>
-                      <Rect
-                        name="hintergrund"
-                        width={F.w}
-                        height={F.h}
-                        fill={doc.hintergrund.verlauf ? undefined : doc.hintergrund.farbe}
-                        fillLinearGradientStartPoint={{ x: 0, y: 0 }}
-                        fillLinearGradientEndPoint={{ x: F.w * 0.3, y: F.h }}
-                        fillLinearGradientColorStops={
-                          doc.hintergrund.verlauf
-                            ? [0, doc.hintergrund.verlauf[0], 1, doc.hintergrund.verlauf[1]]
-                            : undefined
-                        }
-                      />
-                      {doc.elemente.map(knoten)}
-                      <Transformer
-                        ref={trRef}
-                        rotationSnaps={[0, 90, 180, 270]}
-                        rotationSnapTolerance={6}
-                        flipEnabled={false}
-                        anchorSize={14}
-                        anchorCornerRadius={7}
-                        anchorStroke="#2c5aa0"
-                        borderStroke="#2c5aa0"
-                        rotateAnchorOffset={36}
-                        padding={4}
-                        enabledAnchors={trAnker}
-                        boundBoxFunc={(alt, neu) =>
-                          Math.abs(neu.width) < 16 || Math.abs(neu.height) < 16 ? alt : neu
-                        }
-                      />
-                    </Layer>
-                    <Layer listening={false}>
-                      <Line ref={liveRef} visible={false} lineCap="round" lineJoin="round" tension={0.3} />
-                    </Layer>
-                  </Stage>
-                </div>
-              </div>
+              <Stage
+                ref={stageRef}
+                width={flaeche.w}
+                height={flaeche.h}
+                scaleX={sicht.s}
+                scaleY={sicht.s}
+                x={sicht.x}
+                y={sicht.y}
+                onPointerDown={stageDown}
+                onPointerMove={stageMove}
+                onPointerUp={stageUp}
+                onPointerLeave={stageUp}
+                onWheel={rad}
+              >
+                {/* Papier mit Schatten — liegt ausserhalb des Zuschnitts */}
+                <Layer listening={false}>
+                  <Rect
+                    width={F.w}
+                    height={F.h}
+                    fill="#ffffff"
+                    shadowColor="#000000"
+                    shadowBlur={30}
+                    shadowOpacity={0.25}
+                    shadowOffsetY={8}
+                  />
+                </Layer>
+                {/* Alles, was ueber den Rand ragt, wird abgeschnitten — wie im Export */}
+                <Layer clipX={0} clipY={0} clipWidth={F.w} clipHeight={F.h}>
+                  <Rect
+                    name="hintergrund"
+                    width={F.w}
+                    height={F.h}
+                    fill={doc.hintergrund.verlauf ? undefined : doc.hintergrund.farbe}
+                    fillLinearGradientStartPoint={{ x: 0, y: 0 }}
+                    fillLinearGradientEndPoint={{ x: F.w * 0.3, y: F.h }}
+                    fillLinearGradientColorStops={
+                      doc.hintergrund.verlauf
+                        ? [0, doc.hintergrund.verlauf[0], 1, doc.hintergrund.verlauf[1]]
+                        : undefined
+                    }
+                  />
+                  {doc.elemente.map(knoten)}
+                </Layer>
+                {/* Eigene Ebene fuer den Strich im Entstehen: nur sie wird
+                    beim Malen neu gezeichnet, nicht alle Fotos darunter. */}
+                <Layer listening={false} clipX={0} clipY={0} clipWidth={F.w} clipHeight={F.h}>
+                  <Line ref={liveRef} visible={false} lineCap="round" lineJoin="round" tension={0.3} />
+                </Layer>
+                <Layer>
+                  <Transformer
+                    ref={trRef}
+                    rotationSnaps={[0, 90, 180, 270]}
+                    rotationSnapTolerance={6}
+                    flipEnabled={false}
+                    anchorSize={grob ? 24 : 14}
+                    anchorCornerRadius={grob ? 12 : 7}
+                    anchorStrokeWidth={grob ? 2 : 1}
+                    anchorStroke="#2c5aa0"
+                    borderStroke="#2c5aa0"
+                    borderStrokeWidth={grob ? 2 : 1}
+                    rotateAnchorOffset={grob ? 44 : 36}
+                    padding={grob ? 8 : 4}
+                    enabledAnchors={trAnker}
+                    boundBoxFunc={(alt, neu) =>
+                      Math.abs(neu.width) < 16 || Math.abs(neu.height) < 16 ? alt : neu
+                    }
+                  />
+                </Layer>
+              </Stage>
             ) : null}
 
             {geladen && doc.elemente.length === 0 ? (
@@ -1030,7 +1223,7 @@ export default function PosterEditor() {
 
         {/* Eigenschaften */}
         <aside className="max-h-[42%] shrink-0 overflow-y-auto border-t border-line bg-surface md:max-h-none md:w-72 md:border-t-0 md:border-l">
-          <div className="grid gap-5 p-4">
+          <div className="grid gap-5 p-4 sm:grid-cols-2 md:block md:space-y-5">
             {gewaehlt?.typ === "text" ? (
               <>
                 <Abschnitt titel="Text">
@@ -1039,7 +1232,7 @@ export default function PosterEditor() {
                     value={gewaehlt.text}
                     rows={3}
                     onChange={(e) => dispatch(elementAendern(gewaehlt.id, { text: e.target.value }, `${gewaehlt.id}:text`))}
-                    className="w-full resize-y rounded-xl border border-line bg-surface-2 px-3 py-2 text-[0.95rem] text-ink outline-none focus:border-[var(--accent)]"
+                    className="w-full resize-y rounded-xl border border-line bg-surface-2 px-3 py-2 text-base text-ink outline-none focus:border-[var(--accent)]"
                   />
                 </Abschnitt>
                 <Abschnitt titel="Schrift">
@@ -1221,12 +1414,15 @@ export default function PosterEditor() {
                   <Segmented<FormatId>
                     size="sm"
                     value={doc.format}
-                    onChange={(v) => dispatch({ typ: "setzen", aendern: (d) => ({ ...d, format: v }), jetzt: Date.now() })}
+                    onChange={(v) => {
+                      dispatch({ typ: "setzen", aendern: (d) => ({ ...d, format: v }), jetzt: Date.now() });
+                      setAnsicht(null);
+                    }}
                     options={(Object.keys(FORMATE) as FormatId[]).map((f) => ({ value: f, label: FORMATE[f].name }))}
                   />
                 </Abschnitt>
                 <Abschnitt titel="Hintergrund">
-                  <div className="grid grid-cols-5 gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
                     {HINTERGRUENDE.map((h) => (
                       <Farbfeld
                         key={h}
@@ -1280,6 +1476,8 @@ export default function PosterEditor() {
           </div>
         </aside>
       </div>
+
+      {ergebnis ? <ErgebnisDialog ergebnis={ergebnis} onClose={ergebnisSchliessen} /> : null}
     </div>
   );
 }
@@ -1380,7 +1578,7 @@ function Farbfeld({ farbe, aktiv, onClick }: { farbe: string; aktiv: boolean; on
       type="button"
       onClick={onClick}
       aria-label={farbe}
-      className={`aspect-square rounded-lg border transition ${
+      className={`size-10 shrink-0 rounded-lg border transition ${
         aktiv ? "border-[var(--accent)] ring-2 ring-[var(--accent)]" : "border-line"
       }`}
       style={{ background: farbe }}
@@ -1399,14 +1597,14 @@ function Farbwahl({
 }) {
   return (
     <div>
-      <div className="grid grid-cols-7 gap-1.5">
+      <div className="flex flex-wrap gap-1.5">
         {keine ? (
           <button
             type="button"
             onClick={() => onChange("")}
             aria-label="Keine Farbe"
             title="Keine"
-            className={`relative aspect-square overflow-hidden rounded-lg border bg-surface transition ${
+            className={`relative size-10 shrink-0 overflow-hidden rounded-lg border bg-surface transition ${
               wert === "" ? "border-[var(--accent)] ring-2 ring-[var(--accent)]" : "border-line"
             }`}
           >
@@ -1422,8 +1620,85 @@ function Farbwahl({
           onChange={(e) => onChange(e.target.value)}
           title="Eigene Farbe"
           aria-label="Eigene Farbe"
-          className="aspect-square w-full cursor-pointer rounded-lg border border-line bg-transparent"
+          className="size-10 shrink-0 cursor-pointer rounded-lg border border-line bg-transparent"
         />
+      </div>
+    </div>
+  );
+}
+
+/* Nach dem Export: Teilen-Menue des iPads (In Fotos sichern, AirDrop,
+   Dateien, andere Apps) — oder klassisch herunterladen. Das Teilen
+   braucht einen frischen Tipp, deshalb ein eigener Schritt. */
+function ErgebnisDialog({ ergebnis, onClose }: { ergebnis: Ergebnis; onClose: () => void }) {
+  const [datei] = useState(
+    () => new File([ergebnis.blob], ergebnis.name, { type: ergebnis.blob.type || "application/octet-stream" }),
+  );
+  const [teilbar] = useState(() => {
+    try {
+      return typeof navigator.canShare === "function" && navigator.canShare({ files: [datei] });
+    } catch {
+      return false;
+    }
+  });
+
+  function herunterladen() {
+    const url = URL.createObjectURL(ergebnis.blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = ergebnis.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  async function teilen() {
+    try {
+      await navigator.share({ files: [datei] });
+    } catch (e) {
+      // Abbrechen im Teilen-Menue ist kein Fehler.
+      if ((e as Error).name !== "AbortError") herunterladen();
+    }
+  }
+
+  const pdf = ergebnis.art !== "png";
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4" onClick={onClose}>
+      <div
+        className="grid w-full max-w-sm gap-4 rounded-2xl bg-surface p-5 shadow-[var(--shadow-lg)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-lg font-bold">Fertig!</h2>
+            <p className="text-sm text-muted">
+              {ergebnis.name} · {(ergebnis.blob.size / 1024 / 1024).toFixed(1)} MB
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Schließen"
+            className="grid size-10 place-items-center rounded-xl text-muted hover:bg-surface-2 hover:text-ink"
+          >
+            <Icon name="x" size={20} />
+          </button>
+        </div>
+        {/* eslint-disable-next-line @next/next/no-img-element -- lokale Vorschau, kein Optimieren noetig */}
+        <img
+          src={ergebnis.vorschau}
+          alt="Vorschau des Posters"
+          className="mx-auto max-h-[45vh] w-auto rounded-lg border border-line object-contain"
+        />
+        {teilbar ? (
+          <Button variant="primary" size="lg" icon="upload" onClick={() => void teilen()}>
+            {pdf ? "Teilen oder in Dateien sichern" : "Teilen oder in Fotos sichern"}
+          </Button>
+        ) : null}
+        <Button variant={teilbar ? "outline" : "primary"} icon="download" onClick={herunterladen}>
+          Herunterladen
+        </Button>
       </div>
     </div>
   );

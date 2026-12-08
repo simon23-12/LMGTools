@@ -162,6 +162,39 @@ export const FORM_NAMEN: Record<FormArt, string> = {
   herz: "Herz",
 };
 
+/**
+ * Rechnet einen Formpfad auf die echte Groesse um, statt die Form zu
+ * skalieren — so bleibt der Rand bei jeder Groesse und jedem Zoom
+ * gleich dick. Die Pfade benutzen nur M, H, V, L, C, A und Z.
+ */
+export function formPfad(form: FormArt, w: number, h: number): string {
+  const sx = w / 100;
+  const sy = h / 100;
+  const teile = FORM_PFADE[form].match(/[A-Za-z]|-?\d*\.?\d+/g) ?? [];
+  let befehl = "";
+  let n = 0;
+  return teile
+    .map((t) => {
+      if (/[A-Za-z]/.test(t)) {
+        befehl = t.toUpperCase();
+        n = 0;
+        return t;
+      }
+      const z = Number(t);
+      const i = n++;
+      let wert = z;
+      if (befehl === "H") wert = z * sx;
+      else if (befehl === "V") wert = z * sy;
+      else if (befehl === "A") {
+        const k = i % 7;
+        if (k === 0 || k === 5) wert = z * sx;
+        else if (k === 1 || k === 6) wert = z * sy;
+      } else wert = i % 2 === 0 ? z * sx : z * sy;
+      return String(Math.round(wert * 100) / 100);
+    })
+    .join(" ");
+}
+
 function sternPfad(): string {
   const teile: string[] = [];
   for (let i = 0; i < 10; i++) {
@@ -188,31 +221,45 @@ export function fuellZuschnitt(natW: number, natH: number, w: number, h: number)
   return { x: 0, y: (natH - hoehe) / 2, width: natW, height: hoehe };
 }
 
+/** Bilddateien erkennen — iPads liefern manchmal HEIC oder gar keinen Typ. */
+export function istBilddatei(datei: File): boolean {
+  return datei.type.startsWith("image/") || /\.(heic|heif|jpe?g|png|webp|gif)$/i.test(datei.name);
+}
+
 /**
  * Liest eine Bilddatei und verkleinert sie auf hoechstens 1800 px
  * Kantenlaenge. Grosse iPad-Fotos wuerden sonst den Speicher sprengen.
+ *
+ * Bewusst ueber ein <img> statt createImageBitmap: So dreht Safari
+ * Hochkant-Fotos aus der Kamera richtig herum (EXIF) und kann HEIC lesen.
  */
 export async function bildLaden(
-  datei: Blob,
+  datei: File,
 ): Promise<{ src: string; natW: number; natH: number } | null> {
-  if (!datei.type.startsWith("image/")) return null;
   const KANTE = 1800;
+  const url = URL.createObjectURL(datei);
   try {
-    const bitmap = await createImageBitmap(datei);
-    const faktor = Math.min(1, KANTE / Math.max(bitmap.width, bitmap.height));
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const faktor = Math.min(1, KANTE / Math.max(img.naturalWidth, img.naturalHeight));
     const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(bitmap.width * faktor));
-    canvas.height = Math.max(1, Math.round(bitmap.height * faktor));
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * faktor));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * faktor));
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    bitmap.close();
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     // PNG behaelt Transparenz (Sticker, Logos), Fotos werden JPEG.
     const png = datei.type === "image/png" || datei.type === "image/webp" || datei.type === "image/gif";
     const src = png ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.88);
-    return { src, natW: canvas.width, natH: canvas.height };
+    // Canvas sofort freigeben — Safari auf dem iPad hat wenig Canvas-Speicher.
+    canvas.width = 0;
+    canvas.height = 0;
+    return { src, natW: Math.round(img.naturalWidth * faktor), natH: Math.round(img.naturalHeight * faktor) };
   } catch {
     return null;
+  } finally {
+    URL.revokeObjectURL(url);
   }
 }
 
